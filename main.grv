@@ -1,15 +1,15 @@
-namespace std
-	class string: type
-		extl char[] text
-		impl int length
-		
-		fun __USE__()
-			text   = extl
-			length = sizeof(text)
-		end
+import "string"
 
-        
-	end
+std.string name = "Hello World"
+std.string tag = "ab"
+
+scho(name.at(0))
+scho(name.at(4))
+
+name.replace("H", "q")
+
+scho(name.at(0))
+
+if name.contains("q")
+	scho("a")
 end
-
-std.string name = "Hell world"

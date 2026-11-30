@@ -29,7 +29,9 @@ typedef enum {
     NODE_REASSIGN,
     NODE_INLINE,
     NODE_CLASS,
-    NODE_FUN_CLASS
+    NODE_FUN_CLASS,
+    NODE_INDEX,
+    NODE_DEREF_ASSIGN
 } ASTNodeType;
 
 typedef struct {
