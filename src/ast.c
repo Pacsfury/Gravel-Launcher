@@ -477,8 +477,6 @@ static void reject_direct_class_access(const char* ns, const char* value) {
         raiseError("A class must be instantiated before use (e.g. `val x := ClassName`)", "E1112");
 }
 
-// Parses `name[expr]`. The result is a NODE_INDEX that reuses the reassign
-// layout: data.reassign.name = qualified base, data.reassign.value = index.
 static ASTNode* parse_index(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
     Token* name_token = advance(t, c);  // base name
 
@@ -1010,8 +1008,7 @@ ASTNode* parse_repeat(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) 
 
 // Collect statements until `end` (or EOF). On success the trailing `end`
 // has been consumed and the array is returned; `out_count` receives its size.
-static ASTNode** parse_block_statements(const Token* t, int* c, const char* ns, int* out_count, const char* error_msg,
-                                        ARGS_CONTEX* ctx) {
+static ASTNode** parse_block_statements(const Token* t, int* c, const char* ns, int* out_count, const char* error_msg, ARGS_CONTEX* ctx) {
     int cap = 8;
     int count = 0;
     ASTNode** statements = (ASTNode**)malloc(sizeof(ASTNode*) * cap);
@@ -1084,8 +1081,6 @@ ASTNode* parse_for(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
 
     Token* current = peek(t, c);
 
-    // Modern for: `for entry in list` - iterates the loop variable from 0
-    // while it is smaller than the value of the given expression.
     if (current->type == TOKEN_NAME && ((Token*)&t[*c + 1])->type == TOKEN_IN) {
         Token* var_token = advance(t, c);  // consume loop variable name
         advance(t, c);                     // consume 'in'
@@ -1105,9 +1100,7 @@ ASTNode* parse_for(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
         node->data.for_stmt.increment =
             make_reassign(qualified, make_binary(TOKEN_ADD, make_variable(qualified), make_literal("1")));
     }
-    // Classic for: `for int i=0; i<10; i++` or `for i=0; i<10; i=i+1`
-    else if (current->type == TOKEN_INT || current->type == TOKEN_VAR_DEF || current->type == TOKEN_CONST ||
-             current->type == TOKEN_NAME) {
+    else if (current->type == TOKEN_INT || current->type == TOKEN_VAR_DEF || current->type == TOKEN_CONST || current->type == TOKEN_NAME) {
         ASTNode* init = NULL;
 
         if (current->type == TOKEN_INT) {
@@ -1309,7 +1302,6 @@ static ASTNode* parse_function(const Token* tokens, int* c, const char* ns, ARGS
     return funNode;
 }
 
-// Appends `member` to a class member list, growing it when needed.
 static void class_push(ASTNode* program, int* cap, ASTNode* member) {
     if (program->data.program.count >= *cap) {
         *cap *= 2;
@@ -1362,9 +1354,6 @@ static ASTNode* parse_type_member(const Token* t, int* c, const char* class_ns, 
             raiseError("This type class expects a string literal", "E1129");
         add_sym(qualified, SYM_STRING);
 
-        // A char[] member becomes a real, writable byte array in the output. Its
-        // contents are the string the instance was created with; they are filled
-        // in by instantiate_type_class() once `text = extl` has been parsed.
         ASTNode* arr = alloc_node();
         arr->type = NODE_DECLARATION;
         qualify_name(arr->data.var_decl.name, sizeof(arr->data.var_decl.name), class_ns, name_tok->value);
@@ -1532,8 +1521,6 @@ static ASTNode* parse_class(const Token* t, int* c, const char* ns, ARGS_CONTEX*
     ps->extl_type = (TokenType)0;
     ps->extl_value[0] = '\0';
 
-    // This pass only validates the class body; the result is thrown away, so
-    // the whole tree (not just the container) has to be freed.
     ASTNode* validated = parse_class_members(t, c, def->name, is_type, ctx);
 
     ps->extl_active = 0;
@@ -1570,9 +1557,6 @@ static ASTNode* instantiate_type_class(const ClassDef* def, const char* instance
 
     ps->extl_active = 0;
 
-    // Every char[] member now has its final text (set by `text = extl` in
-    // __USE__): copy it into the array declaration so the backend can emit
-    // `@instance.text = global [N x i8] c"..."`.
     for (int i = 0; i < program->data.program.count; i++) {
         ASTNode* m = program->data.program.statements[i];
         if (m->type == NODE_DECLARATION && strcmp(m->data.var_decl.type, "char[]") == 0 && m->data.var_decl.value) {

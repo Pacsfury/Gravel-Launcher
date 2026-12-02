@@ -1,4 +1,51 @@
-import "string"
+namespace std
+	class string: type
+		extl char[] text
+		impl int length
+		
+		fun __USE__()
+			text   = extl
+			length = sizeof(text)
+		end
+		
+		fun replace(char rsrc, char res)
+			char* ractl = &text[0]
+			while *ractl != '\0':
+				if *ractl == rsrc
+					*ractl = res
+				end
+				ractl++
+			end
+		end
+		
+		fun contains(char src) int
+			char* cactl = &text[0]
+			while *cactl != '\0':
+				if *cactl == src
+					return 1
+				end
+				cactl++
+			end
+			return 0
+		end
+
+		fun at(int idx) char
+			return text[idx]
+		end
+
+		fun where(char src) int
+			char* wactl = &text[0]
+			int idx = 0
+			while *wactl != '\0':
+				if *wactl == src
+					return idx
+				end
+				idx++
+			end
+			return -1
+		end
+	end
+end
 
 std.string name = "Hello World"
 std.string tag = "ab"
@@ -12,4 +59,12 @@ scho(name.at(0))
 
 if name.contains("q")
 	scho("a")
+end
+
+for i in 5
+	name.replace(name.at(i), "X")
+end
+
+for i in 5
+	scho(name.at(i))
 end
