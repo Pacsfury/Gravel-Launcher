@@ -48,6 +48,3 @@ namespace std
 		end
 	end
 end
-				
-std.string name = "String Library"
-std.string package_name = "string"

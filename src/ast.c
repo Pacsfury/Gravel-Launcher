@@ -45,8 +45,17 @@ void free_ast(ASTNode* node) {
             free_ast(node->data.binary_op.left);
             free_ast(node->data.binary_op.right);
             break;
+        case NODE_DEREF_ASSIGN:
+            /* uses the binary_op layout: left = pointer expression, right = value */
+            free_ast(node->data.binary_op.left);
+            free_ast(node->data.binary_op.right);
+            break;
         case NODE_UNARY_OP:
             free_ast(node->data.unary_op.operand);
+            break;
+        case NODE_INDEX:
+            /* uses the reassign layout: name = base, value = index expression */
+            free_ast(node->data.reassign.value);
             break;
         case NODE_REASSIGN:
             free_ast(node->data.reassign.value);
@@ -136,6 +145,12 @@ Token* peek(const Token* t, const int* c) { return (Token*)&t[*c]; }
 Token* advance(const Token* t, int* c) {
     (*c)++;
     return (Token*)&t[(*c) - 1];
+}
+
+// `while cond:` / `if cond:` - the colon that may follow a block header is optional
+static void skip_optional_colon(const Token* t, int* c) {
+    if (peek(t, c)->type == TOKEN_COLON)
+        advance(t, c);
 }
 
 static int add_overflow_long_long(long long a, long long b, long long* result) {
@@ -247,6 +262,25 @@ static ASTNode* make_reassign(const char* name, ASTNode* value) {
     return node;
 }
 
+// `&operand` - operand must be a variable or an `x[i]` element
+static ASTNode* make_addr_of(ASTNode* operand) {
+    ASTNode* node = alloc_node();
+    node->type = NODE_UNARY_OP;
+    node->data.unary_op.op = TOKEN_AMPERSAND;
+    node->data.unary_op.operand = operand;
+    return node;
+}
+
+// `*ptr = value` (also produced for `text[i] = value`)
+static ASTNode* make_deref_assign(ASTNode* ptr, ASTNode* value) {
+    ASTNode* node = alloc_node();
+    node->type = NODE_DEREF_ASSIGN;
+    node->data.binary_op.op = TOKEN_ASSIGN;
+    node->data.binary_op.left = ptr;
+    node->data.binary_op.right = value;
+    return node;
+}
+
 ASTNode* getPackage(char* name, ARGS_CONTEX* ctx) {
     for (int i = 0; i < g_parser_state.imported_count; i++) {
         if (strcmp(g_parser_state.imported[i], name) == 0) {
@@ -258,7 +292,7 @@ ASTNode* getPackage(char* name, ARGS_CONTEX* ctx) {
 
     if (g_parser_state.imported_count >= MAX_PACKAGE_BUFFERS || g_parser_state.package_token_count >= MAX_PACKAGE_BUFFERS)
         raiseError("Too many imported packages", "E0034");
-    
+
     snprintf(g_parser_state.imported[g_parser_state.imported_count++], sizeof(g_parser_state.imported[0]), "%s", name);
 
     char* file_path = getPackagePath(name);
@@ -443,15 +477,41 @@ static void reject_direct_class_access(const char* ns, const char* value) {
         raiseError("A class must be instantiated before use (e.g. `val x := ClassName`)", "E1112");
 }
 
+static ASTNode* parse_index(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
+    Token* name_token = advance(t, c);  // base name
+
+    if (peek(t, c)->type != TOKEN_LBRACKET)
+        raiseError("Expected '[' after name", "E0009");
+    advance(t, c);
+
+    ASTNode* index = parse_expression(t, c, ns, ctx);
+
+    if (peek(t, c)->type != TOKEN_RBRACKET)
+        raiseError("Expected ']' after index expression", "E0009");
+    advance(t, c);
+
+    ASTNode* node = alloc_node();
+    node->type = NODE_INDEX;
+    qualify_var(node->data.reassign.name, sizeof(node->data.reassign.name), ns, name_token->value);
+    node->data.reassign.value = index;
+    return node;
+}
+
 ASTNode* parse_unary(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
-    if (peek(t, c)->type == TOKEN_TILDE || peek(t, c)->type == TOKEN_SUB || peek(t, c)->type == TOKEN_ADD) {
+    TokenType first = peek(t, c)->type;
+
+    if (first == TOKEN_TILDE || first == TOKEN_SUB || first == TOKEN_ADD || first == TOKEN_STAR ||
+        first == TOKEN_AMPERSAND) {
         Token* op_token = advance(t, c);
 
         ASTNode* operand = parse_unary(t, c, ns, ctx);
 
+        if (op_token->type == TOKEN_AMPERSAND && operand->type != NODE_INDEX && operand->type != NODE_VARIABLE)
+            raiseError("'&' needs a variable or an element such as `text[0]`", "E1134");
+
         ASTNode* unary_node = alloc_node();
         unary_node->type = NODE_UNARY_OP;
-        unary_node->data.unary_op.op = op_token->type;
+        unary_node->data.unary_op.op = op_token->type;  // TOKEN_STAR = dereference, TOKEN_AMPERSAND = address-of
         unary_node->data.unary_op.operand = operand;
 
         return unary_node;
@@ -556,6 +616,10 @@ ASTNode* parse_primary(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx)
         return make_literal(buf);
     }
 
+    // `text[i]` / `ptr[i]`
+    if (current->type == TOKEN_NAME && ((Token*)&t[*c + 1])->type == TOKEN_LBRACKET)
+        return parse_index(t, c, ns, ctx);
+
     if (current->type == TOKEN_NAME) {
         ASTNode* node = alloc_node();
 
@@ -610,7 +674,7 @@ ASTNode* parse_primary(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx)
 
         TypeSym* sym = find_sym(node->data.literal.value);
         if (sym && sym->kind == SYM_STRING)
-            raiseError("char[] values can't be read at runtime yet (no array support in the backend); use sizeof()",
+            raiseError("char[] values can't be read as a whole; index them (`text[i]`, `&text[0]`) or use sizeof()",
                        "E1130");
         return node;
 
@@ -675,6 +739,22 @@ ASTNode* parse_equality(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx
     return left;
 }
 
+// Chooses the declared type of `val x := expr`: pointers are inferred from `&...`
+static void infer_decl_type(ASTNode* result) {
+    ASTNode* v = result->data.var_decl.value;
+
+    if (v && v->type == NODE_UNARY_OP && v->data.unary_op.op == TOKEN_AMPERSAND) {
+        if (v->data.unary_op.operand->type == NODE_INDEX)
+            strcpy(result->data.var_decl.type, "char*");
+        else
+            strcpy(result->data.var_decl.type, "int*");
+    } else if (v && v->type == NODE_LITERAL && strchr(v->data.literal.value, '.') != NULL) {
+        strcpy(result->data.var_decl.type, "float");
+    } else {
+        strcpy(result->data.var_decl.type, "int");
+    }
+}
+
 ASTNode* parse_statement(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
     Token* current = peek(t, c);
 
@@ -708,12 +788,7 @@ ASTNode* parse_statement(const Token* t, int* c, const char* ns, ARGS_CONTEX* ct
             advance(t, c);
             result->data.var_decl.value = parse_expression(t, c, ns, ctx);
 
-            if (result->data.var_decl.value && result->data.var_decl.value->type == NODE_LITERAL &&
-                strchr(result->data.var_decl.value->data.literal.value, '.') != NULL) {
-                strcpy(result->data.var_decl.type, "float");
-            } else {
-                strcpy(result->data.var_decl.type, "int");
-            }
+            infer_decl_type(result);
         } else {
             raiseError("Missing ':=' in variable declaration", "E0006");
         }
@@ -728,13 +803,24 @@ ASTNode* parse_statement(const Token* t, int* c, const char* ns, ARGS_CONTEX* ct
 
         result->type = NODE_DECLARATION;
 
-        if (current->type == TOKEN_INT || current->type == TOKEN_CHAR) {
+        advance(t, c);
+
+        // `char* p`, `int* p`
+        int is_pointer = 0;
+        if (peek(t, c)->type == TOKEN_STAR) {
+            if (current->type == TOKEN_FLOAT)
+                raiseError("Pointers to float are not supported yet", "E1135");
+            is_pointer = 1;
+            advance(t, c);
+        }
+
+        if (is_pointer) {
+            strcpy(result->data.var_decl.type, current->type == TOKEN_CHAR ? "char*" : "int*");
+        } else if (current->type == TOKEN_INT || current->type == TOKEN_CHAR) {
             strcpy(result->data.var_decl.type, "int");
         } else if (current->type == TOKEN_FLOAT) {
             strcpy(result->data.var_decl.type, "float");
         }
-
-        advance(t, c);
 
         if (peek(t, c)->type == TOKEN_NAME) {
             Token* name_token = advance(t, c);
@@ -796,6 +882,20 @@ ASTNode* parse_statement(const Token* t, int* c, const char* ns, ARGS_CONTEX* ct
                            "E1128");
         }
 
+        // `text[i] = value`
+        if (next->type == TOKEN_LBRACKET) {
+            ASTNode* target = parse_index(t, c, ns, ctx);
+
+            if (peek(t, c)->type == TOKEN_ASSIGN) {
+                advance(t, c);
+                ASTNode* value = parse_expression(t, c, ns, ctx);
+                return make_deref_assign(make_addr_of(target), value);
+            }
+
+            // not an assignment: it is just an element used as an expression statement
+            return target;
+        }
+
         if (next->type == TOKEN_ASSIGN || next->type == TOKEN_VAR_INFER || next->type == TOKEN_ADD_ASSIGN ||
             next->type == TOKEN_SUB_ASSIGN || next->type == TOKEN_STAR_ASSIGN || next->type == TOKEN_DIV_ASSIGN ||
             next->type == TOKEN_MOD_ASSIGN || next->type == TOKEN_INC || next->type == TOKEN_DEC) {
@@ -803,6 +903,19 @@ ASTNode* parse_statement(const Token* t, int* c, const char* ns, ARGS_CONTEX* ct
         }
 
         return parse_expression(t, c, ns, ctx);
+    }
+
+    // `*ptr = value`
+    else if (current->type == TOKEN_STAR) {
+        advance(t, c);
+        ASTNode* ptr = parse_unary(t, c, ns, ctx);
+
+        if (peek(t, c)->type != TOKEN_ASSIGN)
+            raiseError("Expected '=' after a dereferenced pointer", "E0025");
+        advance(t, c);
+
+        ASTNode* value = parse_expression(t, c, ns, ctx);
+        return make_deref_assign(ptr, value);
     }
 
     else if (current->type == TOKEN_SCHO) {
@@ -895,8 +1008,7 @@ ASTNode* parse_repeat(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) 
 
 // Collect statements until `end` (or EOF). On success the trailing `end`
 // has been consumed and the array is returned; `out_count` receives its size.
-static ASTNode** parse_block_statements(const Token* t, int* c, const char* ns, int* out_count, const char* error_msg,
-                                        ARGS_CONTEX* ctx) {
+static ASTNode** parse_block_statements(const Token* t, int* c, const char* ns, int* out_count, const char* error_msg, ARGS_CONTEX* ctx) {
     int cap = 8;
     int count = 0;
     ASTNode** statements = (ASTNode**)malloc(sizeof(ASTNode*) * cap);
@@ -951,6 +1063,8 @@ ASTNode* parse_while(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
     }
     node->data.while_stmt.condition = condition;
 
+    skip_optional_colon(t, c);  // `while cond:`
+
     node->data.while_stmt.statements = parse_block_statements(t, c, ns, &node->data.while_stmt.count, "E0010.2", ctx);
 
     return node;
@@ -967,8 +1081,6 @@ ASTNode* parse_for(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
 
     Token* current = peek(t, c);
 
-    // Modern for: `for entry in list` - iterates the loop variable from 0
-    // while it is smaller than the value of the given expression.
     if (current->type == TOKEN_NAME && ((Token*)&t[*c + 1])->type == TOKEN_IN) {
         Token* var_token = advance(t, c);  // consume loop variable name
         advance(t, c);                     // consume 'in'
@@ -988,9 +1100,7 @@ ASTNode* parse_for(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
         node->data.for_stmt.increment =
             make_reassign(qualified, make_binary(TOKEN_ADD, make_variable(qualified), make_literal("1")));
     }
-    // Classic for: `for int i=0; i<10; i++` or `for i=0; i<10; i=i+1`
-    else if (current->type == TOKEN_INT || current->type == TOKEN_VAR_DEF || current->type == TOKEN_CONST ||
-             current->type == TOKEN_NAME) {
+    else if (current->type == TOKEN_INT || current->type == TOKEN_VAR_DEF || current->type == TOKEN_CONST || current->type == TOKEN_NAME) {
         ASTNode* init = NULL;
 
         if (current->type == TOKEN_INT) {
@@ -1041,6 +1151,8 @@ ASTNode* parse_for(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
         raiseError("Expected loop header after 'for'", "E0024");
     }
 
+    skip_optional_colon(t, c);  // `for ...:`
+
     node->data.for_stmt.statements = parse_block_statements(t, c, ns, &node->data.for_stmt.count, "E0010.3", ctx);
 
     return node;
@@ -1087,6 +1199,14 @@ static ASTNode* parse_function(const Token* tokens, int* c, const char* ns, ARGS
                     next = 'n';
                     advance(tokens, c);
                 } else if (next == 'n') {
+                    // pointer parameter: `char* p` -> type "char*"
+                    if (peek(tokens, c)->type == TOKEN_STAR) {
+                        if (strcmp(newarg.type, "char") != 0 && strcmp(newarg.type, "int") != 0)
+                            raiseError("Only char* and int* parameters are supported", "E1135");
+                        strcat(newarg.type, "*");
+                        advance(tokens, c);
+                        continue;
+                    }
                     if (peek(tokens, c)->type != TOKEN_NAME)
                         raiseError("Expected parameter name", "E0009");
                     strcpy(newarg.name, peek(tokens, c)->value);
@@ -1129,8 +1249,14 @@ static ASTNode* parse_function(const Token* tokens, int* c, const char* ns, ARGS
         Token* rt = advance(tokens, c);
         strcpy(funNode->data.fun_def.returnType, rt->value);
     } else if (peek(tokens, c)->type == TOKEN_INT || peek(tokens, c)->type == TOKEN_CHAR) {
+        int is_char = (peek(tokens, c)->type == TOKEN_CHAR);
         advance(tokens, c);
-        strcpy(funNode->data.fun_def.returnType, "int");
+        if (peek(tokens, c)->type == TOKEN_STAR) {  // `char*` / `int*` return type
+            advance(tokens, c);
+            strcpy(funNode->data.fun_def.returnType, is_char ? "char*" : "int*");
+        } else {
+            strcpy(funNode->data.fun_def.returnType, "int");
+        }
     } else if (peek(tokens, c)->type == TOKEN_FLOAT) {
         advance(tokens, c);
         strcpy(funNode->data.fun_def.returnType, "float");
@@ -1176,7 +1302,6 @@ static ASTNode* parse_function(const Token* tokens, int* c, const char* ns, ARGS
     return funNode;
 }
 
-// Appends `member` to a class member list, growing it when needed.
 static void class_push(ASTNode* program, int* cap, ASTNode* member) {
     if (program->data.program.count >= *cap) {
         *cap *= 2;
@@ -1228,7 +1353,13 @@ static ASTNode* parse_type_member(const Token* t, int* c, const char* class_ns, 
         if (ps->extl_active && ps->extl_type != 0 && ps->extl_type != TOKEN_QUOTE)
             raiseError("This type class expects a string literal", "E1129");
         add_sym(qualified, SYM_STRING);
-        return NULL;
+
+        ASTNode* arr = alloc_node();
+        arr->type = NODE_DECLARATION;
+        qualify_name(arr->data.var_decl.name, sizeof(arr->data.var_decl.name), class_ns, name_tok->value);
+        strcpy(arr->data.var_decl.type, "char[]");
+        arr->data.var_decl.value = make_literal("");
+        return arr;
     }
 
     if (is_extl && ps->extl_active && ps->extl_type == TOKEN_QUOTE)
@@ -1390,8 +1521,6 @@ static ASTNode* parse_class(const Token* t, int* c, const char* ns, ARGS_CONTEX*
     ps->extl_type = (TokenType)0;
     ps->extl_value[0] = '\0';
 
-    // This pass only validates the class body; the result is thrown away, so
-    // the whole tree (not just the container) has to be freed.
     ASTNode* validated = parse_class_members(t, c, def->name, is_type, ctx);
 
     ps->extl_active = 0;
@@ -1427,6 +1556,17 @@ static ASTNode* instantiate_type_class(const ClassDef* def, const char* instance
     ASTNode* program = parse_class_members(def->tokens, &idx, instance_ns, 1, ctx);
 
     ps->extl_active = 0;
+
+    for (int i = 0; i < program->data.program.count; i++) {
+        ASTNode* m = program->data.program.statements[i];
+        if (m->type == NODE_DECLARATION && strcmp(m->data.var_decl.type, "char[]") == 0 && m->data.var_decl.value) {
+            TypeSym* sym = find_sym(m->data.var_decl.name);
+            if (sym)
+                snprintf(m->data.var_decl.value->data.literal.value, sizeof(m->data.var_decl.value->data.literal.value),
+                         "%s", sym->value);
+        }
+    }
+
     return program;
 }
 
@@ -1702,6 +1842,8 @@ ASTNode* parse_if(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
     }
     node->data.if_stmt.condition = condition;
 
+    skip_optional_colon(t, c);  // `if cond:`
+
     while (peek(t, c)->type != TOKEN_ELSEIF && peek(t, c)->type != TOKEN_ELSE && peek(t, c)->type != TOKEN_END &&
            peek(t, c)->type != TOKEN_EOF) {
         ASTNode* inner = parse_statement(t, c, ns, ctx);
@@ -1736,6 +1878,8 @@ ASTNode* parse_if(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
         } else {
             elseif_cond = parse_expression(t, c, ns, ctx);
         }
+
+        skip_optional_colon(t, c);  // `elseif cond:`
 
         ASTNode* elseif_node = alloc_node();
         elseif_node->type = NODE_IF;
@@ -1772,6 +1916,8 @@ ASTNode* parse_if(const Token* t, int* c, const char* ns, ARGS_CONTEX* ctx) {
 
     if (peek(t, c)->type == TOKEN_ELSE) {
         advance(t, c);
+
+        skip_optional_colon(t, c);  // `else:`
 
         // create a program-like node to hold else statements
         ASTNode* else_block = alloc_node();

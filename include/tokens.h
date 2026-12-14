@@ -69,7 +69,10 @@ typedef enum {
     TOKEN_INLINE,
 
     // appended at the end so existing enum values keep their numbers
-    TOKEN_COLON  // `:` in `class name: type`
+    TOKEN_COLON,  // `:` in `class name: type`
+
+    TOKEN_LBRACKET,
+    TOKEN_RBRACKET
 } TokenType;
 
 typedef struct {

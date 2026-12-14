@@ -11,6 +11,11 @@
 #include "../include/tokens.h"
 #include "../include/tollvm.h"
 
+static const char* llvm_type_for(const char* type_name);
+static char* compile_node(FILE* outf, ASTNode* node, int* register_count);
+static char* compile_value_node(FILE* outf, ASTNode* node, int* register_count);
+static const char* expr_type(ASTNode* node);
+
 static const char* current_function_return_type = "void";
 static char emitted_globals[MAX_EMITTED_GLOBALS][256];
 static int emitted_globals_count = 0;
@@ -20,9 +25,22 @@ static char current_function_param_names[32][64];
 static char* current_function_param_ptrs[32];
 static char current_function_param_types[32][32];
 static char emitted_funcs[MAX_EMITTED_FUNCS][256];
+/* Source-level type of every global: "int", "float", "char*", "int*" or "char[]" */
 static char emitted_globals_types[MAX_EMITTED_GLOBALS][32];
 static char emitted_funcs_ret[MAX_EMITTED_FUNCS][32];
 static int emitted_funcs_count = 0;
+
+/* ---------- type helpers ---------- */
+
+static int is_ptr_type(const char* t) { return t != NULL && strchr(t, '*') != NULL; }
+
+/* 8 byte alignment for pointers, 4 for everything else */
+static const char* align_for(const char* llvm_ty) { return strcmp(llvm_ty, "ptr") == 0 ? "8" : "4"; }
+
+/* LLVM type of the element a pointer of this source type points at */
+static const char* elem_llvm_for(const char* src) { return strncmp(src, "char", 4) == 0 ? "i8" : "i32"; }
+
+static int elem_size_for(const char* src) { return strncmp(src, "char", 4) == 0 ? 1 : 4; }
 
 static void register_emitted_function(const char* name, const char* ret) {
     if (emitted_funcs_count < MAX_EMITTED_FUNCS) {
@@ -50,21 +68,123 @@ static int already_emitted(const char* name) {
     return 0;
 }
 
-static void mark_emitted(const char* name, const char* type) {
+static void mark_emitted(const char* name, const char* src_type) {
     if (emitted_globals_count < MAX_EMITTED_GLOBALS) {
         strcpy(emitted_globals[emitted_globals_count], name);
-        strcpy(emitted_globals_types[emitted_globals_count], type); // Save the type
+        strncpy(emitted_globals_types[emitted_globals_count], src_type, sizeof(emitted_globals_types[0]) - 1);
+        emitted_globals_types[emitted_globals_count][sizeof(emitted_globals_types[0]) - 1] = '\0';
         emitted_globals_count++;
     }
 }
 
-static const char* lookup_global_type(const char* name) {
+static const char* lookup_global_src(const char* name) {
     for (int i = 0; i < emitted_globals_count; i++) {
         if (strcmp(emitted_globals[i], name) == 0) {
             return emitted_globals_types[i];
         }
     }
-    return "i32"; // Fallback
+    return "int";  // Fallback
+}
+
+static const char* lookup_global_type(const char* name) { return llvm_type_for(lookup_global_src(name)); }
+
+static const char* llvm_type_for(const char* type_name) {
+    if (!type_name || type_name[0] == '\0')
+        return "i32";
+    if (strchr(type_name, '*'))
+        return "ptr";
+    if (strcmp(type_name, "int") == 0)
+        return "i32";
+    if (strcmp(type_name, "float") == 0)
+        return "float";
+    if (strcmp(type_name, "void") == 0)
+        return "void";
+    return "i32";
+}
+
+static int find_param(const char* name) {
+    for (int i = 0; i < current_function_param_count; i++) {
+        if (strcmp(name, current_function_param_names[i]) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* Source type of the thing an index expression is applied to */
+static const char* index_base_src(const char* name) {
+    int pi = find_param(name);
+    if (pi >= 0)
+        return current_function_param_types[pi];
+    return lookup_global_src(name);
+}
+
+/* Type of `base[i]`'s address: a char[] decays to char*, pointers keep their type */
+static const char* index_ptr_type(const char* base_src) {
+    if (strcmp(base_src, "char[]") == 0)
+        return "char*";
+    return base_src;
+}
+
+/*
+ * Static type of an expression, decided from the AST only (no code is emitted).
+ * Returns "int", "char*" or "int*".
+ */
+static const char* expr_type(ASTNode* node) {
+    if (!node)
+        return "int";
+
+    switch (node->type) {
+        case NODE_VARIABLE: {
+            int pi = find_param(node->data.literal.value);
+            const char* src = (pi >= 0) ? current_function_param_types[pi] : lookup_global_src(node->data.literal.value);
+            return is_ptr_type(src) ? src : "int";
+        }
+        case NODE_UNARY_OP: {
+            if (node->data.unary_op.op == TOKEN_AMPERSAND) {
+                ASTNode* operand = node->data.unary_op.operand;
+                if (operand->type == NODE_INDEX) {
+                    const char* base = index_base_src(operand->data.reassign.name);
+                    if (strcmp(base, "char[]") == 0 || is_ptr_type(base))
+                        return index_ptr_type(base);
+                    return "int";
+                }
+                return "int*";
+            }
+            return "int";
+        }
+        case NODE_BINARY_OP: {
+            TokenType op = node->data.binary_op.op;
+            if (op == TOKEN_ADD || op == TOKEN_SUB) {
+                const char* lt = expr_type(node->data.binary_op.left);
+                const char* rt = expr_type(node->data.binary_op.right);
+                if (is_ptr_type(lt) && is_ptr_type(rt))
+                    return "int";  // pointer difference
+                if (is_ptr_type(lt))
+                    return lt;
+                if (is_ptr_type(rt) && op == TOKEN_ADD)
+                    return rt;
+            }
+            return "int";
+        }
+        case NODE_CALL: {
+            const char* rt = lookup_emitted_function_return(node->data.fun_call.name);
+            if (rt && strcmp(rt, "ptr") == 0)
+                return "char*";
+            return "int";
+        }
+        default:
+            return "int";
+    }
+}
+
+/* Writes `s` as the body of an LLVM c"..." constant */
+static void emit_llvm_cstring(FILE* outf, const char* s) {
+    for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
+        if (*p >= 32 && *p < 127 && *p != '"' && *p != '\\')
+            fputc(*p, outf);
+        else
+            fprintf(outf, "\\%02X", *p);
+    }
 }
 
 static void emit_globals_for_statement(ASTNode* stmt, FILE* outf) {
@@ -73,9 +193,25 @@ static void emit_globals_for_statement(ASTNode* stmt, FILE* outf) {
 
     if (stmt->type == NODE_DECLARATION || stmt->type == NODE_CONSTANT) {
         if (!already_emitted(stmt->data.var_decl.name)) {
+            /* char[] member of a type class: a real, writable byte array */
+            if (strcmp(stmt->data.var_decl.type, "char[]") == 0) {
+                const char* s = stmt->data.var_decl.value ? stmt->data.var_decl.value->data.literal.value : "";
+                fprintf(outf, "@%s = global [%zu x i8] c\"", stmt->data.var_decl.name, strlen(s) + 1);
+                emit_llvm_cstring(outf, s);
+                fprintf(outf, "\\00\", align 1\n");
+                mark_emitted(stmt->data.var_decl.name, "char[]");
+                return;
+            }
+
             const char* type_str = llvm_type_for(stmt->data.var_decl.type);
-            fprintf(outf, "@%s = global %s %s, align 4\n", stmt->data.var_decl.name, type_str, strcmp(type_str, "float") == 0 ? "0.0" : "0");
-            mark_emitted(stmt->data.var_decl.name, type_str);
+            const char* init = "0";
+            if (strcmp(type_str, "float") == 0)
+                init = "0.0";
+            else if (strcmp(type_str, "ptr") == 0)
+                init = "null";
+            fprintf(outf, "@%s = global %s %s, align %s\n", stmt->data.var_decl.name, type_str, init,
+                    align_for(type_str));
+            mark_emitted(stmt->data.var_decl.name, stmt->data.var_decl.type);
         }
         return;
     }
@@ -83,9 +219,9 @@ static void emit_globals_for_statement(ASTNode* stmt, FILE* outf) {
     if (stmt->type == NODE_REASSIGN) {
         if (!already_emitted(stmt->data.var_decl.name)) {
             raiseError("An undeclared variable cannot be reassigned", "E0030");
-        } 
+        }
         return;
-    } 
+    }
 
     if (stmt->type == NODE_FUN_DEF && stmt->data.fun_def.body && stmt->data.fun_def.body->type == NODE_PROGRAM) {
         for (int i = 0; i < stmt->data.fun_def.body->data.program.count; i++) {
@@ -131,18 +267,6 @@ static void emit_globals_for_statement(ASTNode* stmt, FILE* outf) {
             }
         }
     }
-}
-
-static const char* llvm_type_for(const char* type_name) {
-    if (!type_name || type_name[0] == '\0')
-        return "i32";
-    if (strcmp(type_name, "int") == 0)
-        return "i32";
-    if (strcmp(type_name, "float") == 0)
-        return "float";
-    if (strcmp(type_name, "void") == 0)
-        return "void";
-    return "i32";
 }
 
 static void clear_current_function_param_ptrs(void) {
@@ -210,9 +334,10 @@ static void emit_function_definition(FILE* outf, ASTNode* node) {
 
     for (int i = 0; i < current_function_param_count; i++) {
         const char* arg_type = llvm_type_for(current_function_param_types[i]);
-        fprintf(outf, "    %%%s = alloca %s, align 4\n", current_function_param_ptrs[i], arg_type);
-        fprintf(outf, "    store %s %%%s, ptr %%%s, align 4\n", arg_type, current_function_param_names[i],
-                current_function_param_ptrs[i]);
+        fprintf(outf, "    %%%s = alloca %s, align %s\n", current_function_param_ptrs[i], arg_type,
+                align_for(arg_type));
+        fprintf(outf, "    store %s %%%s, ptr %%%s, align %s\n", arg_type, current_function_param_names[i],
+                current_function_param_ptrs[i], align_for(arg_type));
     }
 
     int function_register_count = 1;
@@ -238,12 +363,18 @@ static void emit_function_definition(FILE* outf, ASTNode* node) {
             fprintf(outf, "    ret void\n");
         } else if (strcmp(return_type, "float") == 0) {
             fprintf(outf, "    ret float 0.0\n");
+        } else if (strcmp(return_type, "ptr") == 0) {
+            fprintf(outf, "    ret ptr null\n");
         } else {
             fprintf(outf, "    ret %s 0\n", return_type);
         }
     }
 
     fprintf(outf, "}\n\n");
+
+    /* the parameters belong to the function that was just emitted */
+    clear_current_function_param_ptrs();
+    current_function_param_count = 0;
 }
 
 // compile_node returns NULL for statements; require a value when the node is
@@ -266,10 +397,122 @@ static char* safe_strdup(const char* s) {
     return d;
 }
 
+static char* reg_name(int reg) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%%%d", reg);
+    return safe_strdup(buf);
+}
+
 static int label_counter = 0;
 static int loop_label_counter = 0;
 
 void llvm_scho(FILE* outf, const char* val_to_print) { fprintf(outf, "    call void @cprint(i32 %s)\n", val_to_print); }
+
+/*
+ * Address of `base[index]`. `base` is a char[] member, or a pointer
+ * variable / parameter. Returns the register holding the address.
+ */
+static char* compile_index_address(FILE* outf, ASTNode* node, int* register_count) {
+    const char* name = node->data.reassign.name;
+    const char* src = index_base_src(name);
+
+    char* idx = compile_value_node(outf, node->data.reassign.value, register_count);
+
+    char base[300];
+    if (strcmp(src, "char[]") == 0) {
+        snprintf(base, sizeof(base), "@%s", name);
+    } else if (is_ptr_type(src)) {
+        int pi = find_param(name);
+        int reg = (*register_count)++;
+        if (pi >= 0)
+            fprintf(outf, "    %%%d = load ptr, ptr %%%s, align 8\n", reg, current_function_param_ptrs[pi]);
+        else
+            fprintf(outf, "    %%%d = load ptr, ptr @%s, align 8\n", reg, name);
+        snprintf(base, sizeof(base), "%%%d", reg);
+    } else {
+        raiseError("Only char[] members and pointers can be indexed", "E1131");
+    }
+
+    int reg = (*register_count)++;
+    fprintf(outf, "    %%%d = getelementptr %s, ptr %s, i32 %s\n", reg, elem_llvm_for(index_ptr_type(src)), base, idx);
+    free(idx);
+    return reg_name(reg);
+}
+
+/* Loads an i8/i32 through `ptr_val` and widens it to i32 */
+static char* emit_load_through(FILE* outf, const char* ptr_val, const char* ptr_src_type, int* register_count) {
+    if (strcmp(elem_llvm_for(ptr_src_type), "i8") == 0) {
+        int r1 = (*register_count)++;
+        fprintf(outf, "    %%%d = load i8, ptr %s, align 1\n", r1, ptr_val);
+        int r2 = (*register_count)++;
+        fprintf(outf, "    %%%d = zext i8 %%%d to i32\n", r2, r1);
+        return reg_name(r2);
+    }
+    int r = (*register_count)++;
+    fprintf(outf, "    %%%d = load i32, ptr %s, align 4\n", r, ptr_val);
+    return reg_name(r);
+}
+
+/* pointer +/- integer, integer + pointer, pointer - pointer */
+static char* compile_pointer_arith(FILE* outf, ASTNode* node, int* register_count) {
+    TokenType op = node->data.binary_op.op;
+    ASTNode* ln = node->data.binary_op.left;
+    ASTNode* rn = node->data.binary_op.right;
+    const char* lt = expr_type(ln);
+    const char* rt = expr_type(rn);
+    int lp = is_ptr_type(lt);
+    int rp = is_ptr_type(rt);
+
+    if (lp && rp) {
+        if (op != TOKEN_SUB)
+            raiseError("Two pointers cannot be added together", "E1133");
+        char* a = compile_value_node(outf, ln, register_count);
+        char* b = compile_value_node(outf, rn, register_count);
+        int ra = (*register_count)++;
+        fprintf(outf, "    %%%d = ptrtoint ptr %s to i64\n", ra, a);
+        int rb = (*register_count)++;
+        fprintf(outf, "    %%%d = ptrtoint ptr %s to i64\n", rb, b);
+        int rd = (*register_count)++;
+        fprintf(outf, "    %%%d = sub i64 %%%d, %%%d\n", rd, ra, rb);
+        int rtn = (*register_count)++;
+        fprintf(outf, "    %%%d = trunc i64 %%%d to i32\n", rtn, rd);
+        free(a);
+        free(b);
+        if (elem_size_for(lt) == 4) {
+            int rdv = (*register_count)++;
+            fprintf(outf, "    %%%d = sdiv i32 %%%d, 4\n", rdv, rtn);
+            return reg_name(rdv);
+        }
+        return reg_name(rtn);
+    }
+
+    if (rp && op == TOKEN_SUB)
+        raiseError("A pointer cannot be subtracted from an integer", "E1133");
+
+    const char* ptype = lp ? lt : rt;
+    char* p;
+    char* n;
+    if (lp) {
+        p = compile_value_node(outf, ln, register_count);
+        n = compile_value_node(outf, rn, register_count);
+    } else {
+        n = compile_value_node(outf, ln, register_count);
+        p = compile_value_node(outf, rn, register_count);
+    }
+
+    if (op == TOKEN_SUB) {
+        int neg = (*register_count)++;
+        fprintf(outf, "    %%%d = sub i32 0, %s\n", neg, n);
+        free(n);
+        n = reg_name(neg);
+    }
+
+    int reg = (*register_count)++;
+    fprintf(outf, "    %%%d = getelementptr %s, ptr %s, i32 %s\n", reg, elem_llvm_for(ptype), p, n);
+    free(p);
+    free(n);
+    return reg_name(reg);
+}
 
 static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
     if (!node)
@@ -279,8 +522,24 @@ static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
         case NODE_LITERAL: {
             const char* v = node->data.literal.value;
 
-            if (strcmp(v, "\\n") == 0) {
-                return safe_strdup("10");
+            /* escape sequences such as '\n' and '\0' */
+            if (v[0] == '\\' && v[1] != '\0' && v[2] == '\0') {
+                int code = -1;
+                switch (v[1]) {
+                    case 'n': code = 10; break;
+                    case 't': code = 9; break;
+                    case 'r': code = 13; break;
+                    case '0': code = 0; break;
+                    case '\\': code = 92; break;
+                    case '\'': code = 39; break;
+                    case '"': code = 34; break;
+                    default: break;
+                }
+                if (code >= 0) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "%d", code);
+                    return safe_strdup(buf);
+                }
             }
 
             if (strlen(v) == 1 && !isdigit((unsigned char)v[0])) {
@@ -292,12 +551,12 @@ static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
             // If the literal is a float (contains a decimal), convert to LLVM's exact hex format
             if (strchr(v, '.') && (isdigit((unsigned char)v[0]) || v[0] == '-')) {
                 float f = (float)atof(v);
-                double d = (double)f; 
+                double d = (double)f;
                 unsigned long long hex = 0;
-                
+
                 // Copy the exact bits of the double into an integer
-                memcpy(&hex, &d, sizeof(double)); 
-                
+                memcpy(&hex, &d, sizeof(double));
+
                 char buf[32];
                 snprintf(buf, sizeof(buf), "0x%llX", hex);
                 return safe_strdup(buf);
@@ -308,17 +567,13 @@ static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
 
         case NODE_REASSIGN: {
             char* val = compile_value_node(outf, node->data.reassign.value, register_count);
-            int arg_index = -1;
-            for (int i = 0; i < current_function_param_count; i++) {
-                if (strcmp(node->data.reassign.name, current_function_param_names[i]) == 0) {
-                    arg_index = i;
-                    break;
-                }
-            }
+            int arg_index = find_param(node->data.reassign.name);
             if (arg_index >= 0) {
                 const char* arg_type = llvm_type_for(current_function_param_types[arg_index]);
-                fprintf(outf, "    store %s %s, ptr %%%s, align 4\n", arg_type, val,
-                        current_function_param_ptrs[arg_index]);
+                fprintf(outf, "    store %s %s, ptr %%%s, align %s\n", arg_type, val,
+                        current_function_param_ptrs[arg_index], align_for(arg_type));
+            } else if (strcmp(lookup_global_type(node->data.reassign.name), "ptr") == 0) {
+                fprintf(outf, "    store ptr %s, ptr @%s, align 8\n", val, node->data.reassign.name);
             } else {
                 fprintf(outf, "    store i32 %s, ptr @%s, align 4\n", val, node->data.reassign.name);
             }
@@ -327,43 +582,85 @@ static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
         }
 
         case NODE_VARIABLE: {
-            for (int i = 0; i < current_function_param_count; i++) {
-                if (strcmp(node->data.literal.value, current_function_param_names[i]) == 0) {
-                    const char* arg_type = llvm_type_for(current_function_param_types[i]);
-                    int reg = (*register_count)++;
-                    fprintf(outf, "    %%%d = load %s, ptr %%%s, align 4\n", reg, arg_type,
-                            current_function_param_ptrs[i]);
-                    char buf[32];
-                    snprintf(buf, sizeof(buf), "%%%d", reg);
-                    return safe_strdup(buf);
-                }
+            int pi = find_param(node->data.literal.value);
+            if (pi >= 0) {
+                const char* arg_type = llvm_type_for(current_function_param_types[pi]);
+                int reg = (*register_count)++;
+                fprintf(outf, "    %%%d = load %s, ptr %%%s, align %s\n", reg, arg_type,
+                        current_function_param_ptrs[pi], align_for(arg_type));
+                return reg_name(reg);
             }
 
+            const char* gt = lookup_global_type(node->data.literal.value);
             int reg = (*register_count)++;
-
-            fprintf(outf, "    %%%d = load %s, ptr @%s, align 4\n", reg, lookup_global_type(node->data.literal.value), node->data.literal.value);
-
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%%%d", reg);
-            return safe_strdup(buf);
+            fprintf(outf, "    %%%d = load %s, ptr @%s, align %s\n", reg, gt, node->data.literal.value, align_for(gt));
+            return reg_name(reg);
         }
 
         case NODE_CONSTANT:
         case NODE_DECLARATION: {
+            /* char[] members are fully described by their global definition */
+            if (strcmp(node->data.var_decl.type, "char[]") == 0)
+                return NULL;
+
             if (node->data.var_decl.value) {
+                const char* ty = llvm_type_for(node->data.var_decl.type);
                 char* val = compile_value_node(outf, node->data.var_decl.value, register_count);
-                fprintf(outf, "    store %s %s, ptr @%s, align 4\n", llvm_type_for(node->data.var_decl.type), val, node->data.var_decl.name);
+                fprintf(outf, "    store %s %s, ptr @%s, align %s\n", ty, val, node->data.var_decl.name,
+                        align_for(ty));
                 free(val);
             }
             return NULL;
         }
 
+        case NODE_INDEX: {
+            /* value of `base[i]` */
+            const char* ptr_ty = index_ptr_type(index_base_src(node->data.reassign.name));
+            char* addr = compile_index_address(outf, node, register_count);
+            char* res = emit_load_through(outf, addr, ptr_ty, register_count);
+            free(addr);
+            return res;
+        }
+
+        case NODE_DEREF_ASSIGN: {
+            /* `*p = v` and `text[i] = v` */
+            ASTNode* pn = node->data.binary_op.left;
+            const char* pt = expr_type(pn);
+            if (!is_ptr_type(pt))
+                raiseError("The target of a '*' assignment must be a pointer", "E1132");
+
+            char* p = compile_value_node(outf, pn, register_count);
+            char* v = compile_value_node(outf, node->data.binary_op.right, register_count);
+
+            if (strcmp(elem_llvm_for(pt), "i8") == 0) {
+                int t = (*register_count)++;
+                fprintf(outf, "    %%%d = trunc i32 %s to i8\n", t, v);
+                fprintf(outf, "    store i8 %%%d, ptr %s, align 1\n", t, p);
+            } else {
+                fprintf(outf, "    store i32 %s, ptr %s, align 4\n", v, p);
+            }
+            free(p);
+            free(v);
+            return NULL;
+        }
+
         case NODE_BINARY_OP: {
+            TokenType bop = node->data.binary_op.op;
+
+            if ((bop == TOKEN_ADD || bop == TOKEN_SUB) &&
+                (is_ptr_type(expr_type(node->data.binary_op.left)) ||
+                 is_ptr_type(expr_type(node->data.binary_op.right)))) {
+                return compile_pointer_arith(outf, node, register_count);
+            }
+
+            int ptr_cmp = is_ptr_type(expr_type(node->data.binary_op.left)) ||
+                          is_ptr_type(expr_type(node->data.binary_op.right));
+
             char* left = compile_value_node(outf, node->data.binary_op.left, register_count);
             char* right = compile_value_node(outf, node->data.binary_op.right, register_count);
 
             const char* op_str = "";
-            switch (node->data.binary_op.op) {
+            switch (bop) {
                 case TOKEN_ADD:
                     op_str = "add";
                     break;
@@ -410,20 +707,33 @@ static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
                     op_str = "add";
                     break;
             }
-            if (node->data.binary_op.op == TOKEN_EQUAL || node->data.binary_op.op == TOKEN_NE ||
-                node->data.binary_op.op == TOKEN_LT || node->data.binary_op.op == TOKEN_GT ||
-                node->data.binary_op.op == TOKEN_LE || node->data.binary_op.op == TOKEN_GE) {
+            if (bop == TOKEN_EQUAL || bop == TOKEN_NE || bop == TOKEN_LT || bop == TOKEN_GT || bop == TOKEN_LE ||
+                bop == TOKEN_GE) {
+                const char* cmp_ty = "i32";
+                char pred[8];
+                snprintf(pred, sizeof(pred), "%s", op_str);
+                const char* ls = left;
+                const char* rs = right;
+
+                if (ptr_cmp) {
+                    cmp_ty = "ptr";
+                    if (pred[0] == 's')
+                        pred[0] = 'u';  // pointers compare unsigned
+                    if (strcmp(left, "0") == 0)
+                        ls = "null";
+                    if (strcmp(right, "0") == 0)
+                        rs = "null";
+                }
+
                 int cmp_reg = (*register_count)++;
-                fprintf(outf, "    %%%d = icmp %s i32 %s, %s\n", cmp_reg, op_str, left, right);
+                fprintf(outf, "    %%%d = icmp %s %s %s, %s\n", cmp_reg, pred, cmp_ty, ls, rs);
                 int zext_reg = (*register_count)++;
                 fprintf(outf, "    %%%d = zext i1 %%%d to i32\n", zext_reg, cmp_reg);
 
                 free(left);
                 free(right);
 
-                char buf[32];
-                snprintf(buf, sizeof(buf), "%%%d", zext_reg);
-                return safe_strdup(buf);
+                return reg_name(zext_reg);
             } else {
                 int reg = (*register_count)++;
                 fprintf(outf, "    %%%d = %s i32 %s, %s\n", reg, op_str, left, right);
@@ -431,36 +741,57 @@ static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
                 free(left);
                 free(right);
 
-                char buf[32];
-                snprintf(buf, sizeof(buf), "%%%d", reg);
-                return safe_strdup(buf);
+                return reg_name(reg);
             }
         }
 
         case NODE_UNARY_OP: {
-            char* operand = compile_value_node(outf, node->data.unary_op.operand, register_count);
+            TokenType uop = node->data.unary_op.op;
+            ASTNode* operand_node = node->data.unary_op.operand;
 
-            // op_str isnt used at the moment so it's commented out to shut the compiler
-            //const char* op_str = "";
-            switch (node->data.unary_op.op) {
-                case TOKEN_TILDE:
-                    //op_str = "add";
+            /* &x, &text[i] */
+            if (uop == TOKEN_AMPERSAND) {
+                if (operand_node->type == NODE_INDEX)
+                    return compile_index_address(outf, operand_node, register_count);
+
+                if (operand_node->type == NODE_VARIABLE) {
+                    int pi = find_param(operand_node->data.literal.value);
+                    char buf[300];
+                    if (pi >= 0)
+                        snprintf(buf, sizeof(buf), "%%%s", current_function_param_ptrs[pi]);
+                    else
+                        snprintf(buf, sizeof(buf), "@%s", operand_node->data.literal.value);
+                    return safe_strdup(buf);
+                }
+                raiseError("Can only take the address of a variable or an element", "E1134");
+                return NULL;
+            }
+
+            /* *p */
+            if (uop == TOKEN_STAR) {
+                const char* pt = expr_type(operand_node);
+                if (!is_ptr_type(pt))
+                    raiseError("Cannot dereference a value that is not a pointer", "E1132");
+                char* p = compile_value_node(outf, operand_node, register_count);
+                char* res = emit_load_through(outf, p, pt, register_count);
+                free(p);
+                return res;
+            }
+
+            char* operand = compile_value_node(outf, operand_node, register_count);
+
+            switch (uop) {
+                case TOKEN_TILDE: {
                     int reg = (*register_count)++;
                     fprintf(outf, "    %%%d = xor i32 %s, -1\n", reg, operand);
                     free(operand);
-
-                    char buf[32];
-                    snprintf(buf, sizeof(buf), "%%%d", reg);
-                    return safe_strdup(buf);
-                    break;
+                    return reg_name(reg);
+                }
                 case TOKEN_SUB: {
                     int reg = (*register_count)++;
                     fprintf(outf, "    %%%d = sub i32 0, %s\n", reg, operand);
                     free(operand);
-
-                    char buf[32];
-                    snprintf(buf, sizeof(buf), "%%%d", reg);
-                    return safe_strdup(buf);
+                    return reg_name(reg);
                 }
                 case TOKEN_ADD:
                     return operand;
@@ -491,11 +822,12 @@ static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
             if (node->data.fun_call.arguments && node->data.fun_call.arg_count > 0) {
                 for (int i = 0; i < node->data.fun_call.arg_count; i++) {
                     ASTNode* arg = node->data.fun_call.arguments[i];
+                    const char* arg_ty = is_ptr_type(expr_type(arg)) ? "ptr " : "i32 ";
                     char* arg_val = compile_value_node(outf, arg, register_count);
                     if (i > 0) {
                         strncat(args_buf, ", ", sizeof(args_buf) - strlen(args_buf) - 1);
                     }
-                    strncat(args_buf, "i32 ", sizeof(args_buf) - strlen(args_buf) - 1);
+                    strncat(args_buf, arg_ty, sizeof(args_buf) - strlen(args_buf) - 1);
                     strncat(args_buf, arg_val, sizeof(args_buf) - strlen(args_buf) - 1);
                     free(arg_val);
                 }
@@ -516,9 +848,7 @@ static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
             } else {
                 fprintf(outf, "    %%%d = call %s @%s()\n", reg, rt, node->data.fun_call.name);
             }
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%%%d", reg);
-            return safe_strdup(buf);
+            return reg_name(reg);
         }
 
         case NODE_RETURN: {
@@ -701,8 +1031,7 @@ static char* compile_node(FILE* outf, ASTNode* node, int* register_count) {
             return NULL;
         }
 
-        case NODE_CLASS:
-        {
+        case NODE_CLASS: {
             fputs(node->data.class_code.code, outf);
             fputc('\n', outf);
             return NULL;

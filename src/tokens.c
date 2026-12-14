@@ -252,14 +252,20 @@ TokenS tokenize(const char* file, ARGS_CONTEX* ctx, char* from) {
                 token_data->tokens[token_data->token_count].type = TOKEN_COMMA;
                 break;
             case '[':
-                // `[]` is one token (TOKEN_TYPEIS_LIST); `char[][]` is two of them
+                // `[]` is one token (TOKEN_TYPEIS_LIST); `char[][]` is two of them.
+                // A '[' followed by anything else opens an index expression: `text[i]`.
                 if (*(source + 1) == ']') {
                     token_data->tokens[token_data->token_count].type = TOKEN_TYPEIS_LIST;
                     strcpy(token_data->tokens[token_data->token_count].value, "[]");
                     source++;  // consume '[', the common source++ below consumes ']'
                 } else {
-                    raiseError("Only '[]' is supported for now", "E0003");
+                    token_data->tokens[token_data->token_count].type = TOKEN_LBRACKET;
+                    strcpy(token_data->tokens[token_data->token_count].value, "[");
                 }
+                break;
+            case ']':
+                token_data->tokens[token_data->token_count].type = TOKEN_RBRACKET;
+                strcpy(token_data->tokens[token_data->token_count].value, "]");
                 break;
             case '=':
                 if (*(source + 1) == '=') {
@@ -274,16 +280,13 @@ TokenS tokenize(const char* file, ARGS_CONTEX* ctx, char* from) {
                     token_data->tokens[token_data->token_count].type = TOKEN_VAR_INFER;
                     source++;
                 } else if (token_data->token_count > 0 && token_data->tokens[token_data->token_count - 1].type == TOKEN_PACKAGE) {
+                    // `package: name` - the colon is just decoration
                     source++;
                     continue;
-                } else if (token_data->token_count > 1 &&
-                           token_data->tokens[token_data->token_count - 1].type == TOKEN_NAME &&
-                           token_data->tokens[token_data->token_count - 2].type == TOKEN_CLASS) {
-                    // `class name: type`
+                } else {
+                    // `class name: type` and the optional block opener in `while cond:`
                     token_data->tokens[token_data->token_count].type = TOKEN_COLON;
                     strcpy(token_data->tokens[token_data->token_count].value, ":");
-                } else {
-                    raiseError("Unexpected token", "E0001");
                 }
                 break;
             case '\n':
